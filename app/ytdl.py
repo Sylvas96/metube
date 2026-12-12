@@ -3,6 +3,7 @@ import shutil
 import yt_dlp
 import collections
 import collections.abc
+import contextlib
 import copy
 from collections import OrderedDict
 import time
@@ -27,8 +28,11 @@ import format_catalog
 from music_metadata import MusicMetadataPreProcessor
 from datetime import datetime
 from state_store import AtomicJsonStore, from_json_compatible, read_legacy_shelf, to_json_compatible
-from subscriptions import _entry_id, annotate_feed_entry, is_channel_extraction, unexpected_ytdl_error
-from url_guard import validate_url, install_socket_guard, socket_guard_scope, download_proxies
+from subscriptions import (
+    _entry_id, _pot_provider_urls, annotate_feed_entry, extraction_guard, is_channel_extraction,
+    unexpected_ytdl_error,
+)
+from url_guard import validate_url, install_socket_guard, download_proxies
 from urllib.parse import urlsplit
 
 log = logging.getLogger('ytdl')
@@ -128,36 +132,6 @@ class _ExtractYtdlLogger(_DownloadYtdlLogger):
 # vanish in the child can deadlock it silently before it does any work. This
 # app creates background threads (executors, notifier callbacks) well before
 # any download starts, so forcing fork there reproduces exactly that hazard.
-# The image ships yt-dlp's bgutil PO token provider and starts it on loopback
-# (docker-entrypoint.sh); the plugin dials this URL unless pointed elsewhere.
-# Without a token YouTube serves 403s, so the connect-time guard has to let the
-# download subprocess reach it.
-_POT_PROVIDER_DEFAULT_URL = 'http://127.0.0.1:4416'
-
-# extractor-arg keys the bgutil HTTP provider reads its base URL from: the
-# current one first, then the deprecated form it still honours.
-_POT_PROVIDER_BASE_URL_ARGS = (
-    ('youtubepot-bgutilhttp', 'base_url'),
-    ('youtube', 'getpot_bgutil_baseurl'),
-)
-
-
-def _pot_provider_urls(ytdl_opts: dict) -> tuple:
-    """Every PO token provider endpoint this download may dial: the bundled one,
-    plus any the operator pointed yt-dlp at through ``extractor_args``. The
-    bundled server runs either way, so it stays allowed even when a base URL is
-    configured."""
-    urls = [_POT_PROVIDER_DEFAULT_URL]
-    extractor_args = ytdl_opts.get('extractor_args')
-    if isinstance(extractor_args, dict):
-        for ie_key, arg in _POT_PROVIDER_BASE_URL_ARGS:
-            section = extractor_args.get(ie_key)
-            values = section.get(arg) if isinstance(section, dict) else None
-            if values:
-                urls.append(values[0])
-    return tuple(urls)
-
-
 _MP_CTX = (
     multiprocessing.get_context("fork")
     if sys.platform.startswith("linux") and "fork" in multiprocessing.get_all_start_methods()
@@ -380,6 +354,27 @@ def _is_state_path(real_state_dir: str | None, real_roots, real_target: str) -> 
     )
 
 
+@contextlib.contextmanager
+def _closing_ydl(ydl):
+    """Use *ydl*, then close it to release its HTTP connections.
+
+    A YoutubeDL keeps its connection pool open until close(). In the
+    long-lived main process, one left to the garbage collector kept its
+    sockets in CLOSE_WAIT, two per add, until the process ran out of file
+    descriptors and every request failed (#1144).
+
+    close() also writes the cookie jar back to ``cookiefile``. The main
+    process has never done that, and should not start: it would rewrite the
+    shared cookies file in place on every add, from concurrent extractions,
+    and could put a stale jar over cookies just uploaded. So it is skipped.
+    """
+    try:
+        yield ydl
+    finally:
+        ydl.params.pop('cookiefile', None)
+        ydl.close()
+
+
 class _ConfinedYoutubeDL(yt_dlp.YoutubeDL):
     """A ``YoutubeDL`` that refuses to emit any output path outside the allowed roots.
 
@@ -464,10 +459,18 @@ def _resolve_outtmpl_fields(template: str, info_dict: dict, prefixes: tuple[str,
     return template
 
 
+def _join_prefix(prefix: str, name: str) -> str:
+    """*prefix* before *name*, with a '.' between them unless the prefix already
+    ends in a separator: "Show - " gives "Show - Title", not "Show - .Title" (#994)."""
+    if prefix[-1:].isspace() or prefix.endswith(('-', '_', '.')):
+        return f'{prefix}{name}'
+    return f'{prefix}.{name}'
+
+
 def _prefix_outtmpl_basename(template: str, prefix: str) -> str:
     """Put *prefix* on the final path component, keeping '/' separators."""
     directory, _, name = template.rpartition('/')
-    return f'{directory}/{prefix}.{name}' if directory else f'{prefix}.{name}'
+    return f'{directory}/{_join_prefix(prefix, name)}' if directory else _join_prefix(prefix, name)
 
 
 _MAX_ENTRY_SANITIZE_DEPTH = 64
@@ -643,8 +646,8 @@ class DownloadInfo:
         audio_tags='with_cover',
         video_password=None,
     ):
-        self.id = id if len(custom_name_prefix) == 0 else f'{custom_name_prefix}.{id}'
-        self.title = title if len(custom_name_prefix) == 0 else f'{custom_name_prefix}.{title}'
+        self.id = id if len(custom_name_prefix) == 0 else _join_prefix(custom_name_prefix, id)
+        self.title = title if len(custom_name_prefix) == 0 else _join_prefix(custom_name_prefix, title)
         self.url = url
         self.quality = quality
         self.download_type = download_type
@@ -1779,11 +1782,6 @@ class DownloadQueue:
         return opts
 
     def __extract_info(self, url, ytdl_options_presets=None, ytdl_options_overrides=None, logger=None, video_password=None):
-        # NOTE: extraction runs in the main process, so the connect-time socket
-        # guard (installed only in the download subprocess) does not apply here.
-        # The ingress validate_url check guards the submitted URL, but redirects
-        # followed during extraction are not re-validated. See url_guard's module
-        # docstring for why the guard can't be installed process-wide.
         debug_logging = logging.getLogger().isEnabledFor(logging.DEBUG)
         user_opts = self._build_ytdl_options(ytdl_options_presets, ytdl_options_overrides, video_password)
         params = {
@@ -1809,7 +1807,26 @@ class DownloadQueue:
         imp = user_opts.get('impersonate')
         if imp is not None:
             params['impersonate'] = yt_dlp.networking.impersonate.ImpersonateTarget.from_str(imp)
-        return yt_dlp.YoutubeDL(params=params).extract_info(url, download=False)
+        # Extraction runs in the main process, outside the download subprocess's
+        # socket guard, and follows redirects: guard this thread while it runs.
+        with extraction_guard(self.config, user_opts), \
+                _closing_ydl(yt_dlp.YoutubeDL(params=params)) as ydl:
+            return ydl.extract_info(url, download=False)
+
+    def __temp_dir_for(self, dldirectory):
+        """The temp directory for a download going to *dldirectory*.
+
+        yt-dlp takes a finished file at the temp path for this run's own output:
+        it skips the download and moves that file to the target. TEMP_DIR
+        defaults to the download directory, so a download into a subfolder
+        would claim a same-named file already finished in the root, report it
+        as done with the options it asked for, and move it out of the root
+        (#1140). When TEMP_DIR is a download root, a download keeps its temp
+        files in its own folder, as the yt-dlp CLI does without a temp path.
+        """
+        temp_dir = os.path.realpath(self.config.TEMP_DIR)
+        roots = {os.path.realpath(self.config.DOWNLOAD_DIR), os.path.realpath(self.config.AUDIO_DOWNLOAD_DIR)}
+        return dldirectory if temp_dir in roots else self.config.TEMP_DIR
 
     def __calc_download_path(self, download_type, folder):
         base_directory = self.config.AUDIO_DOWNLOAD_DIR if download_type == 'audio' else self.config.DOWNLOAD_DIR
@@ -1854,7 +1871,7 @@ class DownloadQueue:
             if feed_item:
                 output = _prefix_outtmpl_basename(output, dl.custom_name_prefix)
             else:
-                output = f'{dl.custom_name_prefix}.{output}'
+                output = _join_prefix(dl.custom_name_prefix, output)
         ytdl_options = self._build_ytdl_options(
             getattr(dl, 'ytdl_options_presets', None),
             getattr(dl, 'ytdl_options_overrides', {}) or {},
@@ -1864,7 +1881,7 @@ class DownloadQueue:
         if playlist_item_limit > 0:
             log.info(f'playlist limit is set. Processing only first {playlist_item_limit} entries')
             ytdl_options['playlistend'] = playlist_item_limit
-        download = Download(dldirectory, self.config.TEMP_DIR, output, output_chapter, dl.quality, dl.format, ytdl_options, dl, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR)
+        download = Download(dldirectory, self.__temp_dir_for(dldirectory), output, output_chapter, dl.quality, dl.format, ytdl_options, dl, allow_private=self.config.ALLOW_PRIVATE_ADDRESSES, state_dir=self.config.STATE_DIR)
         is_upcoming = (
             getattr(dl, 'live_status', None) == 'is_upcoming'
             or getattr(dl, 'status', None) == 'scheduled'
@@ -1944,15 +1961,11 @@ class DownloadQueue:
         # this is the main process, outside the download subprocess's socket
         # guard, fetching a thumbnail URL the feed chose and saving the response
         # where /download serves it — so it gets that guard, for this thread.
-        with socket_guard_scope(
-            self.config.ALLOW_PRIVATE_ADDRESSES,
-            proxy_urls=(user_opts.get('proxy'),),
-            service_urls=_pot_provider_urls(user_opts),
-        ):
-            _ConfinedYoutubeDL(
-                params=params, allowed_roots=(dldirectory, self.config.TEMP_DIR),
-                state_dir=self.config.STATE_DIR,
-            ).process_ie_result(feed, download=False)
+        with extraction_guard(self.config, user_opts), _closing_ydl(_ConfinedYoutubeDL(
+            params=params, allowed_roots=(dldirectory, self.config.TEMP_DIR),
+            state_dir=self.config.STATE_DIR,
+        )) as ydl:
+            ydl.process_ie_result(feed, download=False)
 
     async def __write_feed_metadata(self, entry, etype, options: DownloadOptions):
         try:
